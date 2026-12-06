@@ -2,6 +2,8 @@ package com.marginallyclever.musicstreamer;
 
 import com.formdev.flatlaf.FlatLightLaf;
 import com.marginallyclever.discordbot.DiscordBot;
+import com.marginallyclever.discordbot.GuildOption;
+import com.marginallyclever.discordbot.VoiceChannelOption;
 import com.sedmelluq.discord.lavaplayer.player.AudioLoadResultHandler;
 import com.sedmelluq.discord.lavaplayer.player.AudioPlayer;
 import com.sedmelluq.discord.lavaplayer.player.AudioPlayerManager;
@@ -17,6 +19,8 @@ import org.slf4j.LoggerFactory;
 
 import javax.swing.*;
 import javax.swing.border.EmptyBorder;
+import java.util.Objects;
+import java.util.List;
 import java.awt.*;
 import java.awt.datatransfer.DataFlavor;
 import java.awt.datatransfer.StringSelection;
@@ -26,7 +30,8 @@ import java.awt.dnd.DragSource;
 import java.awt.event.*;
 import java.io.File;
 import java.io.IOException;
-import java.util.Objects;
+import java.net.URI;
+import java.net.URISyntaxException;
 
 /**
  * Please note that if you stream copyrighted music you are liable for any legal consequences.
@@ -49,9 +54,13 @@ public class MusicStreamer extends JPanel {
     private final JProgressBar trackProgressBar = new JProgressBar();
     private final JSlider volumeSlider = new JSlider();
     private final JToggleButton loopAtEndButton = new JToggleButton(loopIcon);
+    private final JComboBox<GuildOption> guilds = new JComboBox<>();
+    private final JComboBox<VoiceChannelOption> voiceChannels = new JComboBox<>();
+    private final JLabel destinationStatus = new JLabel("No destination selected.");
+    private boolean updatingDestinationSelectors;
     private int currentlyPlayingIndex = -1;
 
-    public static void main(String[] args) {
+    static void main(String[] args) {
         FlatLightLaf.setup();
 
         JFrame frame = new JFrame("Music Streamer");
@@ -167,8 +176,11 @@ public class MusicStreamer extends JPanel {
     private void scrubToPosition(MouseEvent e, JProgressBar progressBar) {
         int mouseX = e.getX();
         int progressBarVal = (int) Math.round(((double) mouseX / (double) progressBar.getWidth()) * progressBar.getMaximum());
-        musicManager.player.getPlayingTrack().setPosition(progressBarVal);
-        progressBar.setValue(progressBarVal);
+        var track = musicManager.player.getPlayingTrack();
+        if (track != null) {
+            track.setPosition(progressBarVal);
+            progressBar.setValue(progressBarVal);
+        }
     }
 
     private void setupQueueDisplay() {
@@ -298,7 +310,7 @@ public class MusicStreamer extends JPanel {
                             }
                         }
                     } else if(support.isDataFlavorSupported(DataFlavor.javaFileListFlavor)) {
-                        java.util.List<File> files = (java.util.List<File>) support.getTransferable().getTransferData(DataFlavor.javaFileListFlavor);
+                        List<File> files = (List<File>) support.getTransferable().getTransferData(DataFlavor.javaFileListFlavor);
                         for (File file : files) {
                             queueModel.addElement(file.getAbsolutePath());
                         }
@@ -376,45 +388,171 @@ public class MusicStreamer extends JPanel {
     private void setupGuildSelection(JPanel guildSelectionContainer,JPanel voiceChannelsContainer) {
         guildSelectionContainer.add(new JLabel("Guild"), BorderLayout.WEST);
 
-        var list = discordBot.getGuilds();
-        list.addFirst("None");
-        var guilds = new JComboBox<>(list.toArray(new String[0]));
+        populateGuilds(null);
         guildSelectionContainer.add(guilds, BorderLayout.CENTER);
-        guilds.addItemListener(e -> {
-            if (e.getStateChange() == ItemEvent.SELECTED) {
-                // is e is the first item by index?
-                if(guilds.getSelectedIndex()==0) {
-                    discordBot.setGuild(null);
-                    return;
-                }
-                System.out.println("Selected " + e.getItem());
-                discordBot.setGuild((String) e.getItem());
-                updateVoiceChannels(voiceChannelsContainer);
+        guilds.addActionListener(e -> {
+            if (updatingDestinationSelectors) return;
+            var selectedGuild = (GuildOption) guilds.getSelectedItem();
+            if (selectedGuild == null) return;
+            if (selectedGuild.isNone()) {
+                discordBot.setGuild(null);
+                updateVoiceChannels(voiceChannelsContainer, null);
+            } else if (discordBot.setGuild(selectedGuild.id())) {
+                updateVoiceChannels(voiceChannelsContainer, null);
+            } else {
+                destinationStatus.setText("Could not select that server.");
             }
+            updateDestinationStatus();
+        });
+
+        var actions = new JPanel(new FlowLayout(FlowLayout.RIGHT, 4, 0));
+        var refreshButton = new JButton("Refresh");
+        refreshButton.setToolTipText("Refresh the servers the bot can access");
+        refreshButton.addActionListener(e -> {
+            discordBot.refreshGuilds();
+            populateGuilds(discordBot.getSelectedGuildId());
+            updateVoiceChannels(voiceChannelsContainer, discordBot.getSelectedVoiceChannelId());
+            updateDestinationStatus();
+        });
+        var inviteButton = new JButton("Invite bot");
+        inviteButton.addActionListener(e -> openInviteLink());
+        actions.add(refreshButton);
+        actions.add(inviteButton);
+        guildSelectionContainer.add(actions, BorderLayout.EAST);
+
+        updateVoiceChannels(voiceChannelsContainer, null);
+        voiceChannels.addActionListener(e -> {
+            if (updatingDestinationSelectors) return;
+            var selectedChannel = (VoiceChannelOption) voiceChannels.getSelectedItem();
+            if (selectedChannel == null) return;
+            if (selectedChannel.isNone()) {
+                discordBot.leaveVoiceChannel();
+            } else if (!discordBot.selectVoiceChannel(selectedChannel.id(), musicManager.getSendHandler())) {
+                destinationStatus.setText("Could not select that voice channel.");
+                return;
+            }
+            updateDestinationStatus();
         });
     }
 
-    private void updateVoiceChannels(JPanel voiceChannelsContainer) {
+    private void populateGuilds(String selectedGuildId) {
+        updatingDestinationSelectors = true;
+        try {
+            guilds.removeAllItems();
+            guilds.addItem(GuildOption.NONE);
+            discordBot.getGuilds().forEach(guilds::addItem);
+            selectGuildOption(selectedGuildId);
+        } finally {
+            updatingDestinationSelectors = false;
+        }
+    }
+
+    private void selectGuildOption(String guildId) {
+        if (guildId == null) {
+            guilds.setSelectedItem(GuildOption.NONE);
+            return;
+        }
+        for (int i = 0; i < guilds.getItemCount(); i++) {
+            var option = guilds.getItemAt(i);
+            if (option.id().equals(guildId)) {
+                guilds.setSelectedItem(option);
+                return;
+            }
+        }
+        guilds.setSelectedItem(GuildOption.NONE);
+    }
+
+    private void updateVoiceChannels(JPanel voiceChannelsContainer, String selectedChannelId) {
         voiceChannelsContainer.removeAll();
 
-        var list = discordBot.getVoiceChannels();
-        list.addFirst("None");
-        var voiceChannels = new JComboBox<>(list.toArray(new String[0]));
         voiceChannelsContainer.add(new JLabel("Voice Channel"),BorderLayout.WEST);
         voiceChannelsContainer.add(voiceChannels,BorderLayout.CENTER);
+        voiceChannelsContainer.add(destinationStatus, BorderLayout.SOUTH);
 
-        voiceChannels.addItemListener(e->{
-            if(e.getStateChange() == ItemEvent.SELECTED) {
-                System.out.println("Selected "+e.getItem());
-                if(discordBot.joinVoiceChannel((String)e.getItem())) {
-                    // success
-                    discordBot.getAudioManager().setSendingHandler(musicManager.getSendHandler());
-                };
-            }
-        });
+        updatingDestinationSelectors = true;
+        try {
+            voiceChannels.removeAllItems();
+            voiceChannels.addItem(VoiceChannelOption.NONE);
+            discordBot.getVoiceChannels().forEach(voiceChannels::addItem);
+            selectVoiceChannelOption(selectedChannelId);
+        } finally {
+            updatingDestinationSelectors = false;
+        }
 
         revalidate();
         repaint();
+    }
+
+    private void selectVoiceChannelOption(String channelId) {
+        if (channelId == null) {
+            voiceChannels.setSelectedItem(VoiceChannelOption.NONE);
+            return;
+        }
+        for (int i = 0; i < voiceChannels.getItemCount(); i++) {
+            var option = voiceChannels.getItemAt(i);
+            if (option.id().equals(channelId)) {
+                voiceChannels.setSelectedItem(option);
+                return;
+            }
+        }
+        voiceChannels.setSelectedItem(VoiceChannelOption.NONE);
+    }
+
+    private void updateDestinationStatus() {
+        String guildId = discordBot.getSelectedGuildId();
+        String channelId = discordBot.getSelectedVoiceChannelId();
+        if (guildId == null) {
+            destinationStatus.setText("No destination selected.");
+        } else if (channelId == null) {
+            destinationStatus.setText("Select a voice channel.");
+        } else {
+            var guild = discordBot.getGuilds().stream().filter(option -> option.id().equals(guildId)).findFirst();
+            var channel = discordBot.getVoiceChannels().stream().filter(option -> option.id().equals(channelId)).findFirst();
+            destinationStatus.setText("Selected: " + channel.map(VoiceChannelOption::name).orElse(channelId)
+                    + " on " + guild.map(GuildOption::name).orElse(guildId)
+                    + " (connection may take a moment).");
+        }
+    }
+
+    private void openInviteLink() {
+        String inviteUrl = discordBot.getInviteUrl();
+        if (inviteUrl == null || inviteUrl.isBlank()) {
+            JOptionPane.showMessageDialog(this, "The bot is not connected to Discord.", "Invite bot", JOptionPane.ERROR_MESSAGE);
+            return;
+        }
+
+        try {
+            if (!Desktop.isDesktopSupported() || !Desktop.getDesktop().isSupported(Desktop.Action.BROWSE)) {
+                showCopyableInviteLink(inviteUrl);
+                return;
+            }
+            Desktop.getDesktop().browse(new URI(inviteUrl));
+        } catch (IOException | URISyntaxException | UnsupportedOperationException | SecurityException e) {
+            logger.warn("Could not open the bot invite link in a browser", e);
+            showCopyableInviteLink(inviteUrl);
+        }
+    }
+
+    private void showCopyableInviteLink(String inviteUrl) {
+        var urlField = new JTextField(inviteUrl, 40);
+        urlField.setEditable(false);
+        urlField.selectAll();
+        var copyButton = new JButton("Copy");
+        copyButton.addActionListener(e -> {
+            try {
+                Toolkit.getDefaultToolkit().getSystemClipboard().setContents(new StringSelection(inviteUrl), null);
+                copyButton.setText("Copied");
+            } catch (HeadlessException | IllegalStateException | SecurityException ex) {
+                logger.warn("Could not copy the bot invite link", ex);
+                urlField.setEditable(true);
+                urlField.requestFocusInWindow();
+                urlField.selectAll();
+            }
+        });
+        var panel = new JPanel(new BorderLayout(4, 4));
+        panel.add(urlField, BorderLayout.CENTER);
+        panel.add(copyButton, BorderLayout.EAST);
+        JOptionPane.showMessageDialog(this, panel, "Bot invite link", JOptionPane.INFORMATION_MESSAGE);
     }
 }
 

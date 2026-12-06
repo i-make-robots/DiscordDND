@@ -20,3 +20,20 @@ S is a string (text), W is a whole number. Stuff [in brackets] is optional.
 
 Many attributes have abbreviations - for example, i or int will both equal intelligence.
 ```
+
+# MusicStreamer
+
+A simple music streamer for Discord. Drag and drop music files into the window, wipe 
+the progress bar to seek/scratch.
+
+**Please note that if you stream copyrighted music you are liable for any legal consequences.**
+
+On first launch, enter the Discord bot token. Use **Invite bot** to open the bot's
+Discord authorization page and add it to another server. The invite requests view,
+connect, and speak permissions. If a browser cannot be opened, the app displays a
+copyable invite link.
+
+After inviting the bot, click **Refresh** to update the server list. Select a server
+and voice channel to route the current music there; the server and channel IDs are
+shown to distinguish duplicate names. Select **None** for either control to leave
+the voice channel. Changing destinations does not clear the current track or queue.

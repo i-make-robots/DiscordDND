@@ -4,11 +4,14 @@ import club.minnced.discord.jdave.interop.JDaveSessionFactory;
 import net.dv8tion.jda.api.JDA;
 import net.dv8tion.jda.api.JDABuilder;
 import net.dv8tion.jda.api.audio.AudioModuleConfig;
+import net.dv8tion.jda.api.audio.AudioSendHandler;
 import net.dv8tion.jda.api.entities.Guild;
+import net.dv8tion.jda.api.entities.channel.concrete.VoiceChannel;
 import net.dv8tion.jda.api.events.message.MessageReceivedEvent;
 import net.dv8tion.jda.api.exceptions.InvalidTokenException;
 import net.dv8tion.jda.api.hooks.ListenerAdapter;
 import net.dv8tion.jda.api.managers.AudioManager;
+import net.dv8tion.jda.api.Permission;
 import net.dv8tion.jda.api.requests.GatewayIntent;
 import org.jetbrains.annotations.NotNull;
 import org.slf4j.Logger;
@@ -26,8 +29,8 @@ public class DiscordBot extends ListenerAdapter {
     private final Class<?> owner;
     private JDA jda;
     private Guild guild;
-    private final List<String> voiceChannels = new ArrayList<>();
-    private AudioManager audioManager=null;
+    private VoiceChannel selectedVoiceChannel;
+    private AudioManager audioManager;
     private final EventListenerList listeners = new EventListenerList();
 
     private void forgetToken() {
@@ -86,56 +89,136 @@ public class DiscordBot extends ListenerAdapter {
         }
     }
 
-    public void setGuild(String item) {
-        guild = jda.getGuilds().stream().filter(g->g.getName().contentEquals(item)).findFirst().orElse(null);
-        if(guild==null) {
-            logger.error("Could not find guild "+item);
-            return;
+    DiscordBot(@NotNull Class<?> owner, JDA jda) {
+        this.owner = owner;
+        this.jda = jda;
+    }
+
+    public String getInviteUrl() {
+        if (jda == null) return null;
+        return jda.getInviteUrl(Permission.VIEW_CHANNEL, Permission.VOICE_CONNECT, Permission.VOICE_SPEAK);
+    }
+
+    public List<GuildOption> getGuilds() {
+        if (jda == null) return List.of();
+        return toGuildOptions(jda.getGuilds());
+    }
+
+    public List<GuildOption> refreshGuilds() {
+        if (jda == null) {
+            setGuild(null);
+            return List.of();
         }
 
-        voiceChannels.clear();
-        guild.getVoiceChannels().forEach(channel -> voiceChannels.add(channel.getName()));
-
-        // get the audio manager
-        audioManager = guild.getAudioManager();
+        var guilds = jda.getGuilds();
+        if (guild != null) {
+            Guild refreshedGuild = guilds.stream()
+                    .filter(candidate -> candidate.getId().equals(guild.getId()))
+                    .findFirst().orElse(null);
+            if (refreshedGuild == null) {
+                setGuild(null);
+            } else {
+                guild = refreshedGuild;
+                audioManager = refreshedGuild.getAudioManager();
+                if (selectedVoiceChannel != null) {
+                    selectedVoiceChannel = refreshedGuild.getVoiceChannels().stream()
+                            .filter(channel -> channel.getId().equals(selectedVoiceChannel.getId()))
+                            .findFirst().orElse(null);
+                    if (selectedVoiceChannel == null) leaveVoiceChannel();
+                }
+            }
+        }
+        return toGuildOptions(guilds);
     }
 
-    public List<String> getGuilds() {
-        var guilds = new ArrayList<String>();
-        jda.getGuilds().forEach(guild -> guilds.add(guild.getName()));
-        return guilds;
+    public List<VoiceChannelOption> getVoiceChannels() {
+        if (guild == null) return List.of();
+        var channels = new ArrayList<VoiceChannelOption>();
+        guild.getVoiceChannels().forEach(channel -> channels.add(new VoiceChannelOption(channel.getId(), channel.getName())));
+        return channels;
     }
 
-    public List<String> getVoiceChannels() {
-        return voiceChannels;
+    public String getSelectedGuildId() {
+        return guild == null ? null : guild.getId();
     }
 
-    public AudioManager getAudioManager() {
-        return audioManager;
+    public String getSelectedVoiceChannelId() {
+        return selectedVoiceChannel == null ? null : selectedVoiceChannel.getId();
     }
 
-    /**
-     * Join the voice channel with the given name.
-     * @param channelName the name of the voice channel to join.
-     * @return true if the channel was found and joined, false otherwise.
-     */
-    public boolean joinVoiceChannel(String channelName) {
-        if(guild==null) {
-            logger.error("Guild not set.");
+    public boolean setGuild(String guildId) {
+        if (guildId == null || guildId.isBlank()) {
+            leaveVoiceChannel();
+            guild = null;
+            audioManager = null;
+            return true;
+        }
+
+        if (jda == null) return false;
+        Guild selectedGuild = jda.getGuilds().stream()
+                .filter(candidate -> candidate.getId().equals(guildId))
+                .findFirst().orElse(null);
+        if (selectedGuild == null) {
+            logger.error("Could not find guild " + guildId);
             return false;
         }
 
-        var voiceChannel = guild.getVoiceChannelsByName(channelName, true).stream().findFirst();
-        if (voiceChannel.isEmpty()) {
-            logger.error("Voice channel not found: " + channelName);
-            return false;
-        }
-
-        var audioManager = guild.getAudioManager();
-
-        audioManager.openAudioConnection(voiceChannel.get());
-        logger.info("Joined voice channel: " + channelName);
+        if (guild == null || !guild.getId().equals(selectedGuild.getId())) leaveVoiceChannel();
+        guild = selectedGuild;
+        audioManager = selectedGuild.getAudioManager();
         return true;
+    }
+
+    public boolean selectVoiceChannel(String channelId, AudioSendHandler sendHandler) {
+        if (channelId == null || channelId.isBlank()) {
+            leaveVoiceChannel();
+            return true;
+        }
+        if (guild == null || audioManager == null) return false;
+
+        VoiceChannel channel = guild.getVoiceChannels().stream()
+                .filter(candidate -> candidate.getId().equals(channelId))
+                .findFirst().orElse(null);
+        if (channel == null) {
+            logger.error("Voice channel not found: " + channelId);
+            leaveVoiceChannel();
+            return false;
+        }
+
+        leaveVoiceChannel();
+        try {
+            audioManager.setSendingHandler(sendHandler);
+            audioManager.openAudioConnection(channel);
+            selectedVoiceChannel = channel;
+            logger.info("Selected voice channel: " + channel.getName());
+            return true;
+        } catch (RuntimeException e) {
+            logger.warn("Could not connect to voice channel " + channel.getId(), e);
+            leaveVoiceChannel();
+            return false;
+        }
+    }
+
+    public void leaveVoiceChannel() {
+        if (audioManager != null) {
+            try {
+                audioManager.setSendingHandler(null);
+            } catch (RuntimeException e) {
+                logger.warn("Could not detach the audio send handler", e);
+            }
+            try {
+                audioManager.closeAudioConnection();
+            } catch (RuntimeException e) {
+                logger.warn("Could not close the voice connection", e);
+            }
+        }
+        selectedVoiceChannel = null;
+    }
+
+    private List<GuildOption> toGuildOptions(List<Guild> guilds) {
+        var options = new ArrayList<GuildOption>();
+        guilds.forEach(item -> options.add(new GuildOption(item.getId(), item.getName())));
+        return options;
     }
 
     @Override
